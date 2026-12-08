@@ -10,6 +10,11 @@ mod asserts {
     // These wrappers are tied to the UCX object/progress context that owns them.
     assert_not_impl_any!(crate::worker::Worker: Send, Sync);
     assert_impl_all!(crate::worker::MtWorker: Send, Sync);
+    // MultiWorker/MultiEp: Send+Sync rests on the runtime-checked MULTI
+    // grant and on waits that hold no lock (src/worker/multi.rs). Plain Ep
+    // and StWorker stay !Send+!Sync (below; compile_fail pins in multi.rs).
+    assert_impl_all!(crate::worker::MultiWorker: Send, Sync);
+    assert_impl_all!(crate::worker::MultiEp: Send, Sync);
     // StWorker is !Send+!Sync by DESIGN: Single-mode workers are
     // master-thread-only with no internal locking; a safe Send/Sync would
     // make the single-thread contract violable through safe code. The

@@ -178,6 +178,83 @@ jobs:
         if: always()
         run: tail -n 80 /tmp/ucx_rma_smoke.log || echo "no UCX log written"
 
+  # #236: MultiWorker needs a UCX that GRANTS ThreadMode::Multi, i.e. one built
+  # with --enable-mt (UCX's configure default is off, and the other jobs build
+  # without it). UCXRS_REQUIRE_MT=1 turns the tests' "UCX did not grant
+  # Multi" skip into a failure, so this job cannot pass vacuously.
+  multi_worker:
+    name: MultiWorker (UCX 1.20.0 --enable-mt)
+    runs-on: ubuntu-24.04
+    env:
+      MT_UCX_VER: 1.20.0
+      MT_UCX_SHA256: 7c8a6093cada179aa1d851b83625e3b25ed5658966e309de5118c27a038c7ef9
+      # Bump when the configure flags below change, so a stale build is not restored.
+      MT_UCX_BUILD_REV: 1
+      UCXRS_REQUIRE_MT: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare the UCX prefix
+        run: |
+          sudo mkdir -p "/opt/ucx-mt-$MT_UCX_VER"
+          sudo chown "$(id -u):$(id -g)" "/opt/ucx-mt-$MT_UCX_VER"
+
+      - name: Cache UCX ${{ env.MT_UCX_VER }} (--enable-mt)
+        id: ucx-mt-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/ucx-mt-${{ env.MT_UCX_VER }}
+          key: ucx-mt-${{ runner.os }}-${{ runner.arch }}-${{ env.MT_UCX_VER }}-${{ env.MT_UCX_SHA256 }}-rev${{ env.MT_UCX_BUILD_REV }}
+
+      # Same pinned tarball and optional-library exclusions as rma_smoke, plus
+      # --enable-mt. The test needs tcp (it pins UCX_TLS=tcp itself).
+      - name: Build UCX ${{ env.MT_UCX_VER }} --enable-mt from source (cache miss)
+        if: steps.ucx-mt-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          wget -q "https://github.com/openucx/ucx/releases/download/v${MT_UCX_VER}/ucx-${MT_UCX_VER}.tar.gz"
+          echo "${MT_UCX_SHA256}  ucx-${MT_UCX_VER}.tar.gz" | sha256sum -c -
+          tar -xzf "ucx-${MT_UCX_VER}.tar.gz"
+          cd "ucx-${MT_UCX_VER}"
+          ./configure --prefix="/opt/ucx-mt-${MT_UCX_VER}" --enable-mt --without-java --without-go \
+            --without-cuda --without-rocm --without-verbs --without-rdmacm \
+            --without-knem --without-xpmem --without-fuse3 --without-bfd \
+            --without-ze --without-gdrcopy --without-efa --without-mad \
+            --without-ugni --disable-doxygen-doc
+          make -j"$(nproc)"
+          make install
+
+      - name: Set UCX_PREFIX to the --enable-mt install
+        run: echo "UCX_PREFIX=/opt/ucx-mt-$MT_UCX_VER" >> "$GITHUB_ENV"
+
+      - name: Check the UCX version and MT support
+        shell: bash -eo pipefail {0}
+        run: |
+          "$UCX_PREFIX/bin/ucx_info" -v | tee /tmp/ucx_info.txt
+          grep -q "Library version: ${MT_UCX_VER}" /tmp/ucx_info.txt
+          "$UCX_PREFIX/bin/ucx_info" -b | grep -E "define ENABLE_MT +1"
+
+      # Debug build on purpose: it also exercises the debug-only concurrent
+      # progress check that MultiWorker must opt out of.
+      - name: MultiWorker tests (debug)
+        shell: bash -eo pipefail {0}
+        env:
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --locked --lib worker::multi -- --test-threads=1 --nocapture 2>&1 | tee /tmp/multi.out
+          grep -q "test result: ok. 6 passed" /tmp/multi.out
+          if grep -q "^skipping" /tmp/multi.out; then echo "::error::a MultiWorker test skipped"; exit 1; fi
+
+      - name: MultiWorker tests (release)
+        run: cargo test --locked --release --lib worker::multi -- --test-threads=1
+
+      - name: Full test suite against the MT build
+        run: cargo test --locked -- --test-threads=1
+
   tier1-ucx-122:
     name: Tier 1 (UCX 1.22.0, bindgen + version guard)
     runs-on: ubuntu-24.04

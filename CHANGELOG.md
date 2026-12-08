@@ -4,6 +4,47 @@
 
 ### Added
 
+- **`worker::MultiWorker` / `worker::MultiEp` — `Send + Sync` without a
+  crate lock (#236).** For a worker UCX *granted* `ThreadMode::Multi`.
+  `MultiWorker::new` queries the granted mode and refuses anything else
+  with `UCS_ERR_INVALID_PARAM` (same shape as `StWorker::new` refusing
+  non-Single). A UCX built without `--enable-mt` (UCX's configure
+  default) grants `Single` for a `Multi` request, so there `new` always
+  refuses. `MultiWorker` holds the `Worker` in an `Arc` with no mutex;
+  `progress`, `with_worker` and `worker()` take no lock. Every wait —
+  `flush`, `fence`, `wait_request`, `MultiEp::flush`, `MultiEp::close` —
+  is a non-blocking post followed by a `progress()` + status-check loop on
+  the calling thread, so a thread waiting on a silent peer does not stop
+  other threads' calls on the same worker (the `MtWorker::with_worker`
+  shape holds its mutex across such a wait). Neither the blocking
+  `ucp_worker_flush` nor `ucp_worker_fence` is called: UCX 1.20 waits
+  inside both while holding the worker lock, and with the default
+  `UCX_FENCE_MODE=auto` + protocol layer the fence resolves to `strong`,
+  which is a flush — so `MultiWorker::fence` is a flush loop too.
+  `MultiEp` holds a clone of its worker, so it is always closed before the
+  worker is destroyed. `Worker::progress`'s debug-only concurrent-entry
+  panic is skipped for a worker owned by a `MultiWorker`.
+  Plain `Ep` and `StWorker` stay `!Send + !Sync`, `Worker` stays
+  `!Send + !Sync`, `MtWorker` is unchanged.
+  - Tests (`worker::multi::tests`): two threads on one `MultiWorker` — A
+    blocked in `flush` on a put to a tcp peer that is not progressing, B
+    calls `progress()`, posts and completes a put on a loopback endpoint of
+    the same worker, flushes and closes it, and returns while A is still
+    blocked; then the peer progresses and A's flush completes. Refusals of
+    Single and Serialized workers, the granted-not-requested check (runs on
+    MT and non-MT UCX), idle flush/fence/`wait_request`, and a contrast test
+    that `MtWorker::with_worker` still holds its mutex. The MULTI tests skip
+    on a UCX that does not grant MULTI, or fail with `UCXRS_REQUIRE_MT=1`.
+  - CI: new job "MultiWorker (UCX 1.20.0 --enable-mt)" builds the pinned
+    tarball with `--enable-mt` and runs the tests with
+    `UCXRS_REQUIRE_MT=1` (debug and release), plus the full suite.
+  - `threading_assert.rs` pins `MultiWorker: Send + Sync` and
+    `MultiEp: Send + Sync`; `compile_fail` doctests in `worker/multi.rs`
+    pin `Ep: !Send + !Sync`, `StWorker: !Send + !Sync`, `Worker: !Sync`.
+  - Docs: `Worker::fence` now says it can wait holding UCX's worker lock
+    under MULTI; `THREADING.md` §1/§3/§5 and the crate threading docs list
+    the new types.
+
 - **`worker::StWorker` — single-thread handle.** The lock-free
   counterpart of `MtWorker` for workers UCX granted
   `ThreadMode::Single`: holds the `Worker` directly (an `Arc`, so clones
