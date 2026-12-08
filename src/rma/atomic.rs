@@ -668,6 +668,8 @@ mod tests {
             alive,
             #[cfg(debug_assertions)]
             progressing: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            concurrent_progress: false,
         };
 
         assert_eq!(
