@@ -14,8 +14,8 @@ HPC binding crates keep one shared vocabulary.
 | Layer | Policy |
 |--------|--------|
 | **Context** | UCX documents `ucp_context_h` as shareable across workers/threads → **`Send + Sync`** target. |
-| **Worker** | One owner, one progress loop. **`!Send + !Sync`** today. `ThreadMode::Multi` makes UCX *calls* concurrent-safe, not these Rust values transferable. |
-| **Ep** | Bound to its worker's thread. **`!Send + !Sync`**. Drop before worker (enforced by the `worker_alive` guard only as a last-resort net). |
+| **Worker** | One owner, one progress loop. **`!Send + !Sync`** today. `ThreadMode::Multi` makes UCX *calls* concurrent-safe, not these Rust values transferable. Shared access goes through `MtWorker` (crate mutex) or `MultiWorker` (granted MULTI only, no crate lock). |
+| **Ep** | Bound to its worker's thread. **`!Send + !Sync`**. Drop before worker (enforced by the `worker_alive` guard only as a last-resort net). `MultiEp` is the `Send + Sync` endpoint of a `MultiWorker`. |
 | **Request / OwningRequest** | Owned-data requests (`OwningRequest<'w, D>`, `RecvRequest`, `FetchAmoRequest`, `AmoRequest`) borrow their worker and own their data until completion. **`!Send + !Sync`** (asserted in `src/threading_assert.rs`): complete them on the thread that drives the worker. Freeing a raw request handle does not stop the operation (#68), which is why the data lives in the request. |
 | **MemHandle / RemoteKey / MemHandleGuard** | Registered-memory handles. `!Send + !Sync` until an audited story exists. `RemoteKey<'ep>` borrows the endpoint it was unpacked on (UCX destroys keys before endpoints, #223). |
 | **WorkerAddress / StreamData / MessageHandle** | Borrowed or UCX-owned data guards tied to worker/ep lifetime → **`!Send`** by construction (lifetimes). |
@@ -82,8 +82,9 @@ safety must be decided per *type*, conservatively, at compile time.
 
 ## 3. Current inventory (verified on master @ 201351c)
 
-The crate declares `unsafe impl Send + Sync` for exactly three types —
-`Context` (context.rs), `MtWorker` (worker.rs) and `AmHandler` (am.rs). The
+The crate declares `unsafe impl Send + Sync` for exactly five types —
+`Context` (context.rs), `MtWorker` (worker.rs), `MultiWorker` and `MultiEp`
+(worker/multi.rs) and `AmHandler` (am.rs). The
 `unsafe impl OwnedBuf`/`OwnedBufMut` blocks in completion.rs are buffer
 ownership impls for concrete types (`Vec<u8>`, `Box<[u8]>`, `Box<[u8; N]>`,
 `&'static [u8]`, `&'static [u8; N]`), not `Send` impls; their `Send` is derived structurally.
@@ -105,9 +106,11 @@ Everything else is derived structurally:
 | `MemHandleGuard<'a>` | `PhantomData<&'a mut [u8]>` → `!Send` | correct as-is |
 
 `src/threading_assert.rs` pins part of this table: `assert_impl_all!` /
-`assert_not_impl_any!` over Context, MtWorker and AmHandler (Send+Sync) and
-Worker, Ep, Request, RemoteKey, MemHandle, the owned requests and more
-(!Send/!Sync). A refactor that silently flips one of those breaks the build.
+`assert_not_impl_any!` over Context, MtWorker, MultiWorker, MultiEp and
+AmHandler (Send+Sync) and Worker, StWorker, Ep, Request, RemoteKey, MemHandle,
+the owned requests and more (!Send/!Sync). `compile_fail` doctests in
+`src/worker/multi.rs` pin `Ep: !Send + !Sync`, `StWorker: !Send + !Sync` and
+`Worker: !Sync`. A refactor that silently flips one of those breaks the build.
 `Config`, `Params` and `RecvRequest` are not asserted yet — completing the
 matrix is roadmap item 1 below.
 
@@ -152,4 +155,31 @@ application thread or channel.
    `MtWorker::progress`, which would deadlock) and complete them inside one
    closure. Per-operation
    locking may negate MULTI's parallelism benefit; this is a measured-later
-   caveat, not a benchmark claim.
+   caveat, not a benchmark claim. A flush waited for inside `with_worker`
+   holds the mutex for the whole wait, so `MtWorker` gives SERIALIZED
+   access whatever mode UCX granted.
+6. **Implemented:** `worker::MultiWorker` / `worker::MultiEp` provide
+   `Send + Sync` access with **no crate lock**, only for a worker whose
+   *granted* mode is `ThreadMode::Multi` (`MultiWorker::new` queries it and
+   refuses anything else with `UCS_ERR_INVALID_PARAM`; a UCX built without
+   `--enable-mt` grants `Single` for a `Multi` request, so there it always
+   refuses). Every wait (`flush`, `fence`, `wait_request`, `MultiEp::flush`,
+   `MultiEp::close`) is post + `progress()` + status check on the calling
+   thread, holding no lock between iterations, so a thread waiting on a
+   silent peer does not stop other threads' calls on the same worker. It
+   never calls the blocking `ucp_worker_flush` or `ucp_worker_fence`: UCX
+   1.20 waits inside both while holding the worker lock (`rma/flush.c`;
+   `ucp_worker_fence` is a flush in UCX's default `auto` → `strong` fence
+   mode), so `MultiWorker::fence` is implemented as a flush. Requests stay
+   `!Send + !Sync` and complete on the posting thread. Unit test
+   `worker::multi::tests::flush_waiting_on_a_silent_peer_does_not_block_other_threads`
+   needs an `--enable-mt` UCX (CI job "MultiWorker (UCX 1.20.0
+   --enable-mt)"); elsewhere it skips, or fails with `UCXRS_REQUIRE_MT=1`.
+   Of the UCX 1.20.1 entry points these wrappers call that were checked
+   (worker, endpoint, RMA, rkey, request, AM-handler and listener calls),
+   the ones that do not take the worker lock are lookups
+   (`ucp_worker_query`, `ucp_ep_query`, `ucp_ep_print_info`,
+   `ucp_ep_evaluate_perf`, `ucp_request_check_status`) plus
+   `ucp_worker_release_address` and `ucp_worker_signal` (thread safe by
+   design); for those the soundness rests on UCX's documented MULTI
+   contract, not on a lock we observed.

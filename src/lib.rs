@@ -7,9 +7,11 @@
 //! needs exclusive `&mut Context`). `Worker`, `Ep`, the owned requests and the
 //! handle wrappers such as `MemHandle` and `RemoteKey` are intentionally `!Send`
 //! and `!Sync` (pinned in `src/threading_assert.rs`). For cross-thread access to
-//! one worker, `worker::MtWorker` is the audited `Send + Sync` wrapper; making
-//! the other handles transferable under `ThreadMode::Multi` is future work. See
-//! `THREADING.md` for the full inventory.
+//! one worker there are two audited `Send + Sync` wrappers:
+//! `worker::MtWorker` (any thread-safe granted mode, every call under one crate
+//! mutex: SERIALIZED access) and `worker::MultiWorker` / `worker::MultiEp`
+//! (only a granted `ThreadMode::Multi`, no crate lock, waits that hold no
+//! lock). See `THREADING.md` for the full inventory.
 //!
 //! `worker::ParamsBuilder::thread_mode` selects the UCX contract for calls on
 //! that worker:
@@ -110,7 +112,9 @@
 //!
 //! Requests are `!Send` and `!Sync`: complete them on the thread that drives
 //! the worker. With [`worker::MtWorker`], post, progress and complete inside
-//! one `with_worker` closure (see its docs).
+//! one `with_worker` closure (see its docs). With [`worker::MultiWorker`],
+//! post and complete on one thread through `MultiWorker::worker()`; other
+//! threads keep using the worker meanwhile.
 //!
 
 #![allow(unused_imports)]
