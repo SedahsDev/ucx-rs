@@ -62,6 +62,12 @@ pub struct Worker {
     pub(crate) am_handlers: Vec<std::sync::Arc<crate::am::AmHandler>>,
     #[cfg(debug_assertions)]
     pub(crate) progressing: AtomicBool,
+    /// Set by [`MultiWorker::new`](crate::worker::MultiWorker::new) once UCX
+    /// granted `ThreadMode::Multi`: concurrent `progress()` is then UCX's
+    /// documented use, so the debug re-entry panic is skipped. Never set on
+    /// a worker any other wrapper owns.
+    #[cfg(debug_assertions)]
+    pub(crate) concurrent_progress: bool,
 }
 
 #[cfg(test)]
@@ -556,6 +562,8 @@ impl Worker {
                 am_handlers: Vec::new(),
                 #[cfg(debug_assertions)]
                 progressing: AtomicBool::new(false),
+                #[cfg(debug_assertions)]
+                concurrent_progress: false,
             }),
             Err(ucs_status_t) => Err(ucs_status_t),
         }
@@ -591,12 +599,15 @@ impl Worker {
     /// Prefer one thread owning each worker's progress loop. To wake that loop
     /// from other threads, use [`Self::arm`] and [`Self::get_efd`] rather than
     /// polling from multiple callers. Debug builds panic if this method is
-    /// re-entered concurrently on the same worker.
+    /// re-entered concurrently on the same worker, except on a worker owned
+    /// by a [`MultiWorker`](crate::worker::MultiWorker), where UCX granted
+    /// `ThreadMode::Multi` and concurrent progress is the documented use.
     ///
     /// [threading]: https://github.com/SedahsDev/ucx-rs/blob/master/THREADING.md#21-progress-under-multi-is-a-spinlock-not-a-free-for-all
     pub fn progress(&self) -> bool {
         #[cfg(debug_assertions)]
-        let _progress_guard = ProgressGuard::new(&self.progressing);
+        let _progress_guard =
+            (!self.concurrent_progress).then(|| ProgressGuard::new(&self.progressing));
         let progress = unsafe { ucp_worker_progress(self.handle) };
         progress > 0
     }
@@ -728,6 +739,16 @@ impl Worker {
     }
 
     /// Worker fence — ensures ordering of operations.
+    ///
+    /// This is `ucp_worker_fence`, which can block. With UCX's default
+    /// `UCX_FENCE_MODE=auto` and the protocol layer on (the 1.20 default),
+    /// UCX resolves the mode to `strong` (`ucp_context.c`), and a strong fence
+    /// is a full remote flush waited for inside the call. Under
+    /// `ThreadMode::Multi` UCX holds the worker lock for that whole wait
+    /// (`rma/flush.c`: `ucp_worker_fence` enters the worker critical section
+    /// around `ucp_rma_wait`), so other threads cannot use the worker until
+    /// it returns. [`MultiWorker::fence`](crate::worker::MultiWorker::fence)
+    /// does not call this for that reason.
     pub fn fence(&self) -> Result<(), Status> {
         crate::status_to_result(unsafe { ucp_worker_fence(self.handle) })
     }
