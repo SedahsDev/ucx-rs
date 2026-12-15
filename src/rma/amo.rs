@@ -438,6 +438,46 @@ impl Ep {
         )
     }
 
+    /// Atomic fetch-and bitwise AND 64-bit; completes with the old remote value.
+    pub fn amo_fand64<'w>(
+        &self,
+        worker: &'w Worker,
+        operand: u64,
+        remote_addr: u64,
+        rkey: &RemoteKey,
+    ) -> Result<FetchAmoCompletion<'w, u64>, Status> {
+        // Same owned fetch path as `amo_fxor64`. `atomic_fetch_nbx` is the
+        // deprecated raw wrapper: it ignores its reply-buffer argument and
+        // returns a `Pending` that does not own the operand. `AtomicOp::And`
+        // is the opcode that wrapper would pass (`to_ffi` → `UCP_ATOMIC_OP_AND`).
+        self.fetch_amo(
+            worker,
+            super::atomic::AtomicOp::And.to_ffi(),
+            operand,
+            0,
+            remote_addr,
+            rkey,
+        )
+    }
+
+    /// Atomic fetch-and bitwise OR 64-bit; completes with the old remote value.
+    pub fn amo_for64<'w>(
+        &self,
+        worker: &'w Worker,
+        operand: u64,
+        remote_addr: u64,
+        rkey: &RemoteKey,
+    ) -> Result<FetchAmoCompletion<'w, u64>, Status> {
+        self.fetch_amo(
+            worker,
+            super::atomic::AtomicOp::Or.to_ffi(),
+            operand,
+            0,
+            remote_addr,
+            rkey,
+        )
+    }
+
     /// Atomic fetch-and-swap 64-bit; completes with the old remote value.
     pub fn amo_fswap64<'w>(
         &self,
@@ -678,6 +718,42 @@ impl Ep {
         self.fetch_amo(
             worker,
             ucp_atomic_op_t::UCP_ATOMIC_OP_XOR,
+            operand,
+            0,
+            remote_addr,
+            rkey,
+        )
+    }
+
+    /// Atomic fetch-and bitwise AND 32-bit; completes with the old remote value.
+    pub fn amo_fand32<'w>(
+        &self,
+        worker: &'w Worker,
+        operand: u32,
+        remote_addr: u64,
+        rkey: &RemoteKey,
+    ) -> Result<FetchAmoCompletion<'w, u32>, Status> {
+        self.fetch_amo(
+            worker,
+            super::atomic::AtomicOp::And.to_ffi(),
+            operand,
+            0,
+            remote_addr,
+            rkey,
+        )
+    }
+
+    /// Atomic fetch-and bitwise OR 32-bit; completes with the old remote value.
+    pub fn amo_for32<'w>(
+        &self,
+        worker: &'w Worker,
+        operand: u32,
+        remote_addr: u64,
+        rkey: &RemoteKey,
+    ) -> Result<FetchAmoCompletion<'w, u32>, Status> {
+        self.fetch_amo(
+            worker,
+            super::atomic::AtomicOp::Or.to_ffi(),
             operand,
             0,
             remote_addr,

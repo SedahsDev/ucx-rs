@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Fetching bitwise AND/OR (`amo_fand32/64`, `amo_for32/64`) (#239).**
+  Same signatures and owned-fetch path as `amo_fxor*`: the request owns the
+  operand and the reply slot, and completion is the old remote value.
+  Opcode is `AtomicOp::And` / `Or` (`UCP_ATOMIC_OP_AND` / `OR`:
+  `Result=Y; Y&=X` / `Y|=X`). A loopback test pinned to `TLS=self` checks
+  the old value and that AND, OR, and XOR leave different post-values on
+  the same inputs. `TLS=tcp` has no RMA or atomics; `UCX_ATOMIC_MODE=guess`
+  does not add them.
+
 - **`worker::MultiWorker` / `worker::MultiEp` — `Send + Sync` without a
   crate lock (#236).** For a worker UCX *granted* `ThreadMode::Multi`.
   `MultiWorker::new` queries the granted mode and refuses anything else
