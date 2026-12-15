@@ -110,7 +110,7 @@ pub unsafe fn atomic_op_nbx(
     ))
 }
 
-#[deprecated = "Use Ep::amo_fadd64/amo_fxor64/amo_fswap64/amo_fcswap64 instead"]
+#[deprecated = "Use Ep::amo_fadd64/amo_fxor64/amo_fand64/amo_for64/amo_fswap64/amo_fcswap64 instead"]
 /// Atomic fetch-and-operate on remote memory.
 ///
 /// Performs an atomic operation and stores the OLD value in `reply_buffer`.
@@ -696,8 +696,20 @@ mod tests {
             u64,
             &RemoteKey,
         ) -> Result<super::super::FetchAmoCompletion<'w, u32>, Status>;
-        let _: [F64; 3] = [Ep::amo_fadd64, Ep::amo_fxor64, Ep::amo_fswap64];
-        let _: [F32; 3] = [Ep::amo_fadd32, Ep::amo_fxor32, Ep::amo_fswap32];
+        let _: [F64; 5] = [
+            Ep::amo_fadd64,
+            Ep::amo_fxor64,
+            Ep::amo_fand64,
+            Ep::amo_for64,
+            Ep::amo_fswap64,
+        ];
+        let _: [F32; 5] = [
+            Ep::amo_fadd32,
+            Ep::amo_fxor32,
+            Ep::amo_fand32,
+            Ep::amo_for32,
+            Ep::amo_fswap32,
+        ];
         let _: for<'w> fn(
             &Ep,
             &'w Worker,

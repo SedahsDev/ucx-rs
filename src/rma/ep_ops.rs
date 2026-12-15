@@ -759,6 +759,68 @@ mod tests {
         close(&worker, ep);
     }
 
+    /// One fetch AMO against a fresh target on an already-built self endpoint.
+    /// Returns `(old remote value, post-op target)`.
+    fn fetch_one<T, F>(
+        context: &Context,
+        worker: &Worker,
+        ep: &Ep,
+        initial: T,
+        what: &str,
+        post: F,
+    ) -> (T, T)
+    where
+        T: crate::rma::AmoWord + Copy + PartialEq + std::fmt::Debug,
+        F: for<'w> FnOnce(
+            &Ep,
+            &'w Worker,
+            u64,
+            &RemoteKey,
+        ) -> Result<crate::rma::FetchAmoCompletion<'w, T>, crate::Status>,
+    {
+        let mut target = initial;
+        let remote_addr = &mut target as *mut T as u64;
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut target as *mut T as *mut u8,
+                std::mem::size_of::<T>(),
+            )
+        };
+        let memh = MemHandle::map_slice(context, bytes, 0).expect("map target");
+        let packed = RemoteKey::pack(context, memh.mem_handle()).expect("pack rkey");
+        let rkey = RemoteKey::unpack(ep, &packed).expect("unpack rkey");
+        let completion = post(ep, worker, remote_addr, &rkey)
+            .unwrap_or_else(|status| panic!("post {what}: {status} ({})", transport()));
+        let old = match completion {
+            Completion::Immediate(old) => old,
+            Completion::Pending(mut request) => {
+                let mut old = None;
+                for _ in 0..1_000_000 {
+                    worker.progress();
+                    match request.try_complete() {
+                        Ok(result) => {
+                            old = Some(result.unwrap_or_else(|status| {
+                                panic!("{what}: {status} ({})", transport())
+                            }));
+                            break;
+                        }
+                        Err(still) => request = still,
+                    }
+                }
+                old.unwrap_or_else(|| panic!("{what} did not complete ({})", transport()))
+            }
+        };
+        let param = RequestParamBuilder::new().build();
+        let flush = ep
+            .flush(worker, &param)
+            .unwrap_or_else(|status| panic!("post endpoint flush: {status} ({})", transport()));
+        wait(worker, flush, "endpoint flush");
+        let result = unsafe { *(remote_addr as *const T) };
+        drop(rkey);
+        drop(memh);
+        (old, result)
+    }
+
     #[test]
     fn amo_fcswap64_self_round_trip() {
         run_fetch_amo_test(
@@ -872,6 +934,113 @@ mod tests {
             "amo_fxor32",
             |ep, worker, addr, rkey| ep.amo_fxor32(worker, 0b1100, addr, rkey),
         );
+    }
+
+    /// Fetch-AND and fetch-OR on a self-endpoint loopback, with values that
+    /// are not fetch-XOR. Pinned to `TLS=self`: `tcp` has no RMA or atomics
+    /// (`uct/tcp/tcp_iface.c`), so an env-selected tcp lane would skip the
+    /// path this test exists to run. Swapping `AtomicOp::And` and `Or` fails
+    /// the post-value asserts; implementing either as XOR fails them too.
+    #[test]
+    fn amo_fand_for_distinct_from_xor_on_self() {
+        let params = ParamsBuilder::new()
+            .features(Flags::Rma | Flags::Amo32 | Flags::Amo64)
+            .mt_workers_shared(1)
+            .estimated_num_eps(1)
+            .build();
+        let config = Config::read("", "").expect("config");
+        // SAFETY: live config handle; NUL-terminated name and value.
+        let status = unsafe {
+            crate::ffi::ucp_config_modify(config.handle, c"TLS".as_ptr(), c"self".as_ptr())
+        };
+        assert_eq!(status, crate::ffi::ucs_status_t::UCS_OK, "pin TLS=self");
+        let mut context = Context::new(&config, &params).expect("context");
+        drop(config);
+        let worker = context
+            .worker_create(&WorkerParamsBuilder::new().build())
+            .expect("worker");
+        let address = worker.pack_address().expect("pack address");
+        let remote = RemoteWorkerAddress::new(address.to_vec());
+        let ep = worker
+            .create_ep(EpParamsBuilder::new().address(&remote).build())
+            .expect("endpoint");
+        drop(address);
+
+        // High bits set so a 32-bit truncation of the 64-bit op also fails.
+        // AND, OR, and XOR of these inputs are pairwise distinct.
+        let initial64 = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let operand64 = 0xFF00_FF00_FF00_FF00u64;
+        let (old_and64, post_and64) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial64,
+            "amo_fand64",
+            |ep, worker, addr, rkey| ep.amo_fand64(worker, operand64, addr, rkey),
+        );
+        let (old_or64, post_or64) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial64,
+            "amo_for64",
+            |ep, worker, addr, rkey| ep.amo_for64(worker, operand64, addr, rkey),
+        );
+        let (old_xor64, post_xor64) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial64,
+            "amo_fxor64",
+            |ep, worker, addr, rkey| ep.amo_fxor64(worker, operand64, addr, rkey),
+        );
+        assert_eq!(old_and64, initial64, "fand64 must return the pre-op value");
+        assert_eq!(old_or64, initial64, "for64 must return the pre-op value");
+        assert_eq!(old_xor64, initial64, "fxor64 must return the pre-op value");
+        assert_eq!(post_and64, initial64 & operand64);
+        assert_eq!(post_or64, initial64 | operand64);
+        assert_eq!(post_xor64, initial64 ^ operand64);
+        assert_ne!(post_and64, post_or64);
+        assert_ne!(post_or64, post_xor64);
+        assert_ne!(post_and64, post_xor64);
+
+        let initial32 = 0xF0F0_F0F0u32;
+        let operand32 = 0xFF00_FF00u32;
+        let (old_and32, post_and32) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial32,
+            "amo_fand32",
+            |ep, worker, addr, rkey| ep.amo_fand32(worker, operand32, addr, rkey),
+        );
+        let (old_or32, post_or32) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial32,
+            "amo_for32",
+            |ep, worker, addr, rkey| ep.amo_for32(worker, operand32, addr, rkey),
+        );
+        let (old_xor32, post_xor32) = fetch_one(
+            &context,
+            &worker,
+            &ep,
+            initial32,
+            "amo_fxor32",
+            |ep, worker, addr, rkey| ep.amo_fxor32(worker, operand32, addr, rkey),
+        );
+        assert_eq!(old_and32, initial32, "fand32 must return the pre-op value");
+        assert_eq!(old_or32, initial32, "for32 must return the pre-op value");
+        assert_eq!(old_xor32, initial32, "fxor32 must return the pre-op value");
+        assert_eq!(post_and32, initial32 & operand32);
+        assert_eq!(post_or32, initial32 | operand32);
+        assert_eq!(post_xor32, initial32 ^ operand32);
+        assert_ne!(post_and32, post_or32);
+        assert_ne!(post_or32, post_xor32);
+        assert_ne!(post_and32, post_xor32);
+
+        close(&worker, ep);
     }
 
     #[test]
