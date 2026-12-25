@@ -246,7 +246,12 @@ jobs:
           RUST_BACKTRACE: 1
         run: |
           cargo test --locked --lib worker::multi -- --test-threads=1 --nocapture 2>&1 | tee /tmp/multi.out
-          grep -q "test result: ok. 6 passed" /tmp/multi.out
+          # Assert the suite passed rather than a hardcoded pass count: the count
+          # changes whenever a test is added/removed, and a hardcoded number
+          # re-breaks CI on every such change (this bit #245: 7 tests, expected 6).
+          # "0 failed" still catches any failing test; the skip check below catches skips.
+          grep -q "test result: ok" /tmp/multi.out
+          grep -q "0 failed" /tmp/multi.out
           if grep -q "^skipping" /tmp/multi.out; then echo "::error::a MultiWorker test skipped"; exit 1; fi
 
       - name: MultiWorker tests (release)
