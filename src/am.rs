@@ -129,9 +129,10 @@ fn call_handler(handler: &AmHandler, header: &[u8], data: &[u8]) -> Status {
         AmCallbackKind::FnMut(mutex) => {
             let mut callback = match mutex.lock() {
                 Ok(callback) => callback,
-                // A panic poisons the mutex. Do not invoke a possibly
-                // inconsistent handler again; report the callback failure
-                // to UCX instead.
+                // Poisoned lock (defensive: handler panics are contained inside
+                // catch_unwind below and don't poison the mutex; this guards a
+                // genuinely poisoned lock). Report the callback failure to UCX
+                // instead of invoking a possibly inconsistent handler.
                 Err(_) => return Status::IO_ERROR,
             };
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(header, data)))
@@ -362,14 +363,13 @@ impl Worker {
     /// when the handler does not need to mutate captured state; use
     /// [`Self::am_register_handler`] when it does (that path keeps the mutex).
     ///
-    /// Otherwise identical to [`Self::am_register_handler`] in setup and in how
-    /// panics are mapped: a panicking handler is contained and reported to UCX
-    /// as an error for that call. Two differences from the `FnMut` path, both
-    /// per issue #100: the `Arc` is retained on the worker until the worker is
-    /// dropped (replacing or unregistering does not pop it — `am_unregister`
-    /// does not remove it from `am_handlers`), and a panic is NOT sticky here —
-    /// the next message calls the sync closure again (the `FnMut` path poisons
-    /// its mutex, so later calls return `IO_ERROR` without invoking it).
+    /// Setup and retention match [`Self::am_register_handler`]: the same id/flags
+    /// registration, and the `Arc` is retained on the worker until the worker is
+    /// dropped (replacing or unregistering does not pop it — `am_unregister` does
+    /// not remove it from `am_handlers`; issue #100). A panicking handler is
+    /// contained and reported to UCX as an error for that call, and is not sticky:
+    /// the next message invokes the closure again (neither path latches — the
+    /// `FnMut` arm's comment explains the lock/panic handling).
     pub fn am_register_handler_sync<F>(
         &mut self,
         id: u32,
