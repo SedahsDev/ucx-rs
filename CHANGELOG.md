@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`Worker::am_register_handler_sync`** (#244). New lock-free AM handler
+  registration taking a `Fn + Send + Sync` closure: the trampoline invokes it
+  with no mutex. The existing `am_register_handler`/`FnMut` path keeps its
+  mutex and is unchanged. Adds `am::tests::sync_handler_receives_self_am`.
+
 - **Fetching bitwise AND/OR (`amo_fand32/64`, `amo_for32/64`) (#239).**
   Same signatures and owned-fetch path as `amo_fxor*`: the request owns the
   operand and the reply slot, and completion is the old remote value.

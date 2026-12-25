@@ -152,9 +152,10 @@ impl std::fmt::Debug for MultiWorker {
 // may be used from, and destroyed on, any thread. The Rust state behind the
 // shared `Worker` is atomics and immutable fields; its only non-atomic state
 // is `am_handlers: Vec<Arc<AmHandler>>` (worker.rs:62), which is appended
-// only under `&mut self` (`Worker::am_register_handler`, am.rs:288-323) and
-// never read or mutated through a shared `&Worker`, so a shared `MultiWorker`
-// never hands it out. No method here holds a lock (ours or UCX's) across a
+// only under `&mut self` (`Worker::am_register_handler`, am.rs:352, and
+// `Worker::am_register_handler_sync`, am.rs:390) and never read or mutated
+// through a shared `&Worker`, so a shared `MultiWorker` never hands it out.
+// No method here holds a lock (ours or UCX's) across a
 // wait: every wait is post + `progress()` + status check, so another thread
 // can enter between iterations. This is a soundness argument about the
 // current API surface: adding a `&self` method that mutates `am_handlers`
