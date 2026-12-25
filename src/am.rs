@@ -82,10 +82,24 @@ impl std::fmt::Debug for AmRecvParam {
 }
 
 type AmCallback = Box<dyn FnMut(&[u8], &[u8]) -> Result<(), Status> + Send + 'static>;
+type AmCallbackSync = Box<dyn Fn(&[u8], &[u8]) -> Result<(), Status> + Send + Sync + 'static>;
 
-/// The Rust state retained by [`Worker::am_register_handler`].
+/// The retained callback for a registered AM handler.
+///
+/// `FnMut` keeps the existing runtime mutex (the closure may mutate captured
+/// state and can be invoked from more than one progress thread under
+/// `ThreadMode::Multi`). The `Sync` variant holds a `Fn + Send + Sync`
+/// closure with **no mutex** (Issue #244): an immutable, shareable callback
+/// needs no locking to invoke, so the hot path does not take a lock at all.
+enum AmCallbackKind {
+    FnMut(Mutex<AmCallback>),
+    Sync(AmCallbackSync),
+}
+
+/// The Rust state retained by [`Worker::am_register_handler`] /
+/// [`Worker::am_register_handler_sync`].
 pub struct AmHandler {
-    inner: Mutex<AmCallback>,
+    inner: AmCallbackKind,
     /// Worker the handler is registered on, for rendezvous receives started
     /// from the trampoline. Valid while the handler is: `Worker` retains every
     /// `AmHandler` until after `ucp_worker_destroy`.
@@ -94,7 +108,9 @@ pub struct AmHandler {
 
 // SAFETY: `worker` is only passed to UCX (`ucp_am_recv_data_nbx` in
 // `am_rndv_start`, called from the trampoline in that worker's progress
-// context); Rust never dereferences it.
+// context); Rust never dereferences it. The callback is either a
+// mutex-guarded `FnMut + Send` or a `Fn + Send + Sync`, both `Send + Sync`,
+// so the handler is `Send + Sync` regardless.
 unsafe impl Send for AmHandler {}
 unsafe impl Sync for AmHandler {}
 
@@ -104,16 +120,29 @@ impl std::fmt::Debug for AmHandler {
     }
 }
 
-/// Invoke the safe closure, containing panics. Returns the closure's status
-/// mapped to what UCX accepts (an error code, or `OK`).
+/// Invoke the retained callback, containing panics. Returns the closure's
+/// status mapped to what UCX accepts (an error code, or `OK`). The `FnMut`
+/// variant takes the mutex; the `Fn + Send + Sync` variant (Issue #244) is
+/// invoked without any lock.
 fn call_handler(handler: &AmHandler, header: &[u8], data: &[u8]) -> Status {
-    let mut callback = match handler.inner.lock() {
-        Ok(callback) => callback,
-        // A panic poisons the mutex. Do not invoke a possibly inconsistent
-        // handler again; report the callback failure to UCX instead.
-        Err(_) => return Status::IO_ERROR,
+    let result = match &handler.inner {
+        AmCallbackKind::FnMut(mutex) => {
+            let mut callback = match mutex.lock() {
+                Ok(callback) => callback,
+                // A panic poisons the mutex. Do not invoke a possibly
+                // inconsistent handler again; report the callback failure
+                // to UCX instead.
+                Err(_) => return Status::IO_ERROR,
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(header, data)))
+        }
+        AmCallbackKind::Sync(callback) => {
+            // No lock: an immutable, `Send + Sync` closure is safe to call
+            // from any progress thread. Panics are still contained.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(header, data)))
+        }
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(header, data))) {
+    match result {
         Ok(Ok(())) => Status::OK,
         Ok(Err(status)) if status.is_err() => status,
         // A non-error status in `Err` (for example `IN_PROGRESS`) must never reach UCX
@@ -295,7 +324,7 @@ impl Worker {
         F: FnMut(&[u8], &[u8]) -> Result<(), Status> + Send + 'static,
     {
         let handler = Arc::new(AmHandler {
-            inner: Mutex::new(Box::new(handler)),
+            inner: AmCallbackKind::FnMut(Mutex::new(Box::new(handler))),
             worker: self.handle,
         });
         let params = HandlerParamsBuilder::new()
@@ -324,6 +353,49 @@ impl Worker {
         Ok(())
     }
 
+    /// Register an active-message receive handler with a **lock-free** callback.
+    ///
+    /// This is the Issue #244 path: the closure is `Fn + Send + Sync`, so it is
+    /// immutable and shareable and needs no runtime mutex to invoke. The
+    /// trampoline calls it directly (no lock) from the progress context, which
+    /// removes the per-message lock the `FnMut` registration takes. Use this
+    /// when the handler does not need to mutate captured state; use
+    /// [`Self::am_register_handler`] when it does (that path keeps the mutex).
+    ///
+    /// Otherwise identical to [`Self::am_register_handler`] in setup and in how
+    /// panics are mapped: a panicking handler is contained and reported to UCX
+    /// as an error for that call. Two differences from the `FnMut` path, both
+    /// per issue #100: the `Arc` is retained on the worker until the worker is
+    /// dropped (replacing or unregistering does not pop it — `am_unregister`
+    /// does not remove it from `am_handlers`), and a panic is NOT sticky here —
+    /// the next message calls the sync closure again (the `FnMut` path poisons
+    /// its mutex, so later calls return `IO_ERROR` without invoking it).
+    pub fn am_register_handler_sync<F>(
+        &mut self,
+        id: u32,
+        flags: CbFlags,
+        handler: F,
+    ) -> Result<(), Status>
+    where
+        F: Fn(&[u8], &[u8]) -> Result<(), Status> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(AmHandler {
+            inner: AmCallbackKind::Sync(Box::new(handler)),
+            worker: self.handle,
+        });
+        let params = HandlerParamsBuilder::new()
+            .id(id)
+            .flags(flags)
+            .cb(am_trampoline)
+            .arg(Arc::as_ptr(&handler) as *mut std::ffi::c_void)
+            .build();
+        status_to_result(unsafe { ucp_worker_set_am_recv_handler(self.handle, &params.handle) })?;
+        // Retain exactly like the FnMut path (Issue #100): UCX may still
+        // dispatch an in-flight callback using the previous `arg` pointer.
+        self.am_handlers.push(handler);
+        Ok(())
+    }
+
     #[inline]
     /// Register a raw AM callback. The callback runs in the progress context:
     /// the thread calling `Worker::progress()`, or UCX-internal progress under
@@ -338,7 +410,8 @@ impl Worker {
     }
 
     /// Remove the active-message handler registered for `id`, whether it was installed with
-    /// [`Self::am_register`] or [`Self::am_register_handler`].
+    /// [`Self::am_register`], [`Self::am_register_handler`], or
+    /// [`Self::am_register_handler_sync`].
     ///
     /// UCX clears a handler when it is set again with a null callback, which is what this
     /// does. Removing an id that has no handler succeeds. Rust state of a closure registered
@@ -609,6 +682,51 @@ mod tests {
         let request_param = crate::RequestParamBuilder::new().no_imm_cmpl().build();
         let request = endpoint
             .am_send(&worker, 23, b"h", b"d", &request_param)
+            .unwrap();
+        for _ in 0..1000 {
+            worker.progress();
+            if count.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+        }
+        drop(request);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Issue #244: the lock-free (`Fn + Send + Sync`) registration path
+    /// receives a self-AM just like the mutex-guarded `FnMut` path, and the
+    /// handler is invoked without taking the mutex.
+    #[test]
+    fn sync_handler_receives_self_am() {
+        let context_params = ContextParamsBuilder::new()
+            .features(Flags::Am)
+            .mt_workers_shared(1)
+            .build();
+        let mut context = Context::new(&Config::read("", "").unwrap(), &context_params).unwrap();
+        let worker_params = WorkerParamsBuilder::new().build();
+        let mut worker = context.worker_create(&worker_params).unwrap();
+        let packed = worker.pack_address().unwrap();
+        let address = RemoteWorkerAddress::new(packed.to_vec());
+        drop(packed);
+        let endpoint = worker
+            .create_ep(EpParamsBuilder::new().address(&address).build())
+            .unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // An immutable, shareable closure: it only reads the shared counter
+        // (through `Arc`), so it is `Fn + Send + Sync` and needs no mutex.
+        let handler = {
+            let seen = Arc::clone(&count);
+            move |_header: &[u8], _data: &[u8]| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        };
+        worker
+            .am_register_handler_sync(24, CbFlags::WholeMsg, handler)
+            .unwrap();
+        let request_param = crate::RequestParamBuilder::new().no_imm_cmpl().build();
+        let request = endpoint
+            .am_send(&worker, 24, b"", b"", &request_param)
             .unwrap();
         for _ in 0..1000 {
             worker.progress();
