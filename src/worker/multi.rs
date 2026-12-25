@@ -151,9 +151,14 @@ impl std::fmt::Debug for MultiWorker {
 // releases the worker lock inside every worker/endpoint call, so the worker
 // may be used from, and destroyed on, any thread. The Rust state behind the
 // shared `Worker` is atomics and immutable fields; its only non-atomic state
-// is behind `&mut self`, which this type never lends. No method here holds a
-// lock (ours or UCX's) across a wait: every wait is post + `progress()` +
-// status check, so another thread can enter between iterations.
+// is `am_handlers: Vec<Arc<AmHandler>>` (worker.rs:62), which is appended
+// only under `&mut self` (`Worker::am_register_handler`, am.rs:288-323) and
+// never read or mutated through a shared `&Worker`, so a shared `MultiWorker`
+// never hands it out. No method here holds a lock (ours or UCX's) across a
+// wait: every wait is post + `progress()` + status check, so another thread
+// can enter between iterations. This is a soundness argument about the
+// current API surface: adding a `&self` method that mutates `am_handlers`
+// (or any other non-atomic field) would invalidate it.
 unsafe impl Send for MultiWorker {}
 // SAFETY: see `Send` above. Concurrent `&MultiWorker` calls reach UCX
 // concurrently; that is what the checked MULTI grant permits.
@@ -463,6 +468,17 @@ impl std::error::Error for MultiCloseError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the manual `unsafe impl Send + Sync` bounds. This does not
+    /// establish soundness — the SAFETY block above does — it only fails if
+    /// the impl or the bounds are removed/changed.
+    #[test]
+    fn multi_worker_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MultiWorker>();
+        assert_send_sync::<MultiEp>();
+    }
+
     use crate::context::{Config, Context, Flags, ParamsBuilder as ContextParamsBuilder};
     use crate::memh::MemHandle;
     use crate::rma::RemoteKey;
